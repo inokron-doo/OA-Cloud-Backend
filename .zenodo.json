@@ -1,0 +1,45 @@
+{
+  "title": "SFS SmartFeed Backend",
+  "description": "Central REST API, data layer, alert rules and simple feed-out forecast of the SFS SmartFeed feed monitoring system.",
+  "creators": [
+    {
+      "name": "Rode, Martin",
+      "affiliation": "Inokron d.o.o."
+    }
+  ],
+  "contributors": [
+    {
+      "name": "Novak, Jure",
+      "affiliation": "Inokron d.o.o.",
+      "type": "ProjectLeader"
+    },
+    {
+      "name": "Inokron d.o.o.",
+      "type": "RightsHolder"
+    }
+  ],
+  "license": "agpl-3.0-or-later",
+  "keywords": [
+    "OpenAgri",
+    "SIP13",
+    "precision livestock farming",
+    "feed monitoring",
+    "backend",
+    "REST API",
+    "forecast"
+  ],
+  "upload_type": "software",
+  "access_right": "open",
+  "language": "eng",
+  "grants": [
+    {
+      "id": "10.13039/501100000780::101134083"
+    }
+  ],
+  "notes": "Developed by Inokron d.o.o. under the OpenAgri project (SIP13), funded by the European Union.",
+  "communities": [
+    {
+      "identifier": "openagri"
+    }
+  ]
+}

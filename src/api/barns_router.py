@@ -153,6 +153,14 @@ async def get_feeding_locations_by_barn(
 # matched any device. Manage discovered locations via rename / hide / delete.
 
 
+def _resolve_alerts_when_hidden(feeding_location_id: str, hidden) -> int:
+    """Hiding a location resolves its active alerts. The rule engine skips hidden
+    locations, so nothing else would ever resolve them. Showing it again resolves nothing."""
+    if hidden is not True:
+        return 0
+    return db.clear_alerts(feeding_location_id=feeding_location_id, status="active")
+
+
 @barns_router.put("/feeding-locations/{feeding_location_id}")
 async def update_feeding_location(
     feeding_location_id: str,
@@ -175,10 +183,12 @@ async def update_feeding_location(
             name=request.name,
             is_hidden=request.is_hidden
         )
+        resolved = _resolve_alerts_when_hidden(feeding_location_id, request.is_hidden)
 
         return {
             "message": "Feeding location updated successfully",
-            "feeding_location": result
+            "feeding_location": result,
+            "resolved_alerts": resolved
         }
     except HTTPException:
         raise
@@ -210,9 +220,11 @@ async def set_feeding_location_visibility(
             feeding_location_id=feeding_location_id,
             is_hidden=hidden
         )
+        resolved = _resolve_alerts_when_hidden(feeding_location_id, hidden)
         return {
             "message": "Feeding location visibility updated",
-            "feeding_location": result
+            "feeding_location": result,
+            "resolved_alerts": resolved
         }
     except HTTPException:
         raise

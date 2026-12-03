@@ -39,6 +39,10 @@ ALERT_COOLDOWN_HOURS = int(os.getenv("ALERT_COOLDOWN_HOURS", "6"))
 ALERT_TIMEZONE = os.getenv("ALERT_TIMEZONE", "UTC")
 ALERT_ADMIN_EMAIL = os.getenv("ALERT_ADMIN_EMAIL") or os.getenv("ADMIN_EMAIL") or ""
 ALERT_EXPIRY_HOURS = int(os.getenv("ALERT_EXPIRY_HOURS", "48"))
+# Predicted alerts are also closed when they are past or stale, even if their data source is
+# missing (e.g. the farm stopped sending), so old forecasts never pile up as "upcoming".
+PREDICTED_PAST_HOURS = 6    # predicted time passed by this much: the forecast no longer matters
+PREDICTED_STALE_HOURS = 24  # not re-confirmed by a forecast for this long: stale
 
 # Which rules may email their PREDICTED alerts by default (severity still gates the
 # action; this is the per-rule on/off the farmer can override via rule_config).
@@ -184,6 +188,14 @@ class AlertEngine:
         predicted notifications, the crossing has persisted >= debounce cycles, and
         it has not already emailed (at-most-once via email_sent_at)."""
         alert_data["origin"] = "predicted"
+        cooldown_hours = self._as_int(
+            self.db.get_threshold_value(
+                "alert_cooldown_hours", barn_id=alert_data.get("barn_id"), default=ALERT_COOLDOWN_HOURS
+            ),
+            ALERT_COOLDOWN_HOURS,
+        )
+        if self.db.predicted_recently_dismissed(dedupe_key, cooldown_hours):
+            return  # a user cleared it: snoozed for the alert cooldown
         result = self.db.upsert_predicted_alert(alert_data, dedupe_key)
         if not result:
             return
@@ -550,12 +562,18 @@ class AlertEngine:
                     continue
                 location_name = location.get("name")
 
+                low_pct = crit_pct = None
+                if low_on:
+                    low_pct = self._as_float(self.db.get_threshold_value("low_feed_percent", barn_id=barn_id, feeding_location_id=fl_id, default=20), 20)
+                    crit_pct = self._as_float(self.db.get_threshold_value("low_feed_critical_percent", barn_id=barn_id, feeding_location_id=fl_id, default=10), 10)
+
                 try:
                     data = await get_feed_forecast_from_prediction_service(
                         feeding_location_id=fl_id,
                         barn_id=barn_id,
                         forecast_hours=feed_horizon,
                         apply_local_shift=False,
+                        low_threshold_percent=low_pct,
                     )
                 except Exception as e:
                     logger.warning(f"Feed forecast unavailable for location {fl_id}: {e}")
@@ -568,13 +586,27 @@ class AlertEngine:
                 feed_samples = forecast.feed_timeline(fc_list, weather_samples)
 
                 if low_on:
-                    low_pct = self._as_float(self.db.get_threshold_value("low_feed_percent", barn_id=barn_id, feeding_location_id=fl_id, default=20), 20)
-                    crit_pct = self._as_float(self.db.get_threshold_value("low_feed_critical_percent", barn_id=barn_id, feeding_location_id=fl_id, default=10), 10)
-                    res = continuous.evaluate(low_feed_rule(low_pct, crit_pct), feed_samples, horizon_end)
+                    # Advanced (plug-in) forecasts are read at threshold + offset; see forecast.low_feed_targets.
+                    fc_result = (data or {}).get("result") or {}
+                    warn_at, crit_at, low_at = forecast.low_feed_targets(fc_result, low_pct, crit_pct)
+                    advanced = fc_result.get("model") == "advanced"
+                    res = continuous.evaluate(low_feed_rule(warn_at, crit_at), feed_samples, horizon_end)
                     if res.crossed and res.sample:
                         key = notify.dedupe_key("low_feed", barn_id, fl_id, "predicted")
                         seen_keys.add(key)
                         lvl = res.sample.values.get("feed_level_pct")
+                        if advanced:
+                            predicted_for = low_at if low_at is not None else res.sample.t
+                            level_out = low_pct
+                            message = f"Feed at {location_name} is projected to fall to {low_pct:.0f}%."
+                        else:
+                            predicted_for = res.sample.t
+                            level_out = round(lvl, 1) if lvl is not None else None
+                            message = (
+                                f"Feed at {location_name} is projected to reach {lvl:.1f}%."
+                                if lvl is not None
+                                else f"Low feed projected at {location_name}."
+                            )
                         await self._emit_predicted(
                             {
                                 "alert_type": "low_feed",
@@ -583,14 +615,10 @@ class AlertEngine:
                                 "barn_name": barn.get("name"),
                                 "feeding_location_id": fl_id,
                                 "location_name": location_name,
-                                "predicted_for": res.sample.t,
-                                "current_level": round(lvl, 1) if lvl is not None else None,
+                                "predicted_for": predicted_for,
+                                "current_level": level_out,
                                 "threshold": low_pct,
-                                "message": (
-                                    f"Feed at {location_name} is projected to reach {lvl:.1f}%."
-                                    if lvl is not None
-                                    else f"Low feed projected at {location_name}."
-                                ),
+                                "message": message,
                             },
                             key,
                         )
@@ -664,11 +692,16 @@ class AlertEngine:
     def _reap_predicted(self, seen_keys: set, weather_ok_barns: set, feed_ok_locations: set):
         """Resolve predicted alerts whose dedupe_key wasn't re-seen this cycle — but
         only when the data source for that rule was actually available, so a missing
-        forecast never false-clears a standing prediction."""
+        forecast never false-clears a standing prediction. Past or stale predictions
+        are resolved regardless (see _predicted_expired)."""
         try:
+            now = self._utc_now()
             for row in self.db.get_active_predicted_alerts():
                 key = row.get("dedupe_key")
                 if not key or key in seen_keys:
+                    continue
+                if self._predicted_expired(row, now):
+                    self.db.resolve_alert(row.get("alert_id"))
                     continue
                 atype = row.get("alert_type")
                 if atype == "heat_stress":
@@ -682,6 +715,15 @@ class AlertEngine:
         except Exception as e:
             logger.error(f"Error reaping predicted alerts: {e}")
             traceback.print_exc()
+
+    @staticmethod
+    def _predicted_expired(row: dict, now: datetime) -> bool:
+        """True when a predicted alert is past (its predicted time is more than
+        PREDICTED_PAST_HOURS ago) or stale (not re-confirmed for PREDICTED_STALE_HOURS)."""
+        predicted_for, last_seen = row.get("predicted_for"), row.get("last_seen_at")
+        if predicted_for and predicted_for < now - timedelta(hours=PREDICTED_PAST_HOURS):
+            return True
+        return bool(last_seen and last_seen < now - timedelta(hours=PREDICTED_STALE_HOURS))
 
     async def run(self):
         try:

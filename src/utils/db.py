@@ -9,7 +9,7 @@ import psycopg2
 from psycopg2 import pool, OperationalError
 from psycopg2.extras import RealDictCursor, Json
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import uuid
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -1396,7 +1396,7 @@ class PGDB:
                     add_col("temperature", temperature)
                     add_col("humidity", humidity)
                     add_col("thi", thi)
-                    add_col("raw", raw)
+                    add_col("raw", Json(raw))
 
                     if not insert_cols:
                         raise ValueError("weather_forecasts has no supported insert columns")
@@ -1471,9 +1471,11 @@ class PGDB:
 
                     where_sql = " AND ".join(where_clauses)
 
+                    # Every scheduler run stores a new batch and old batches are kept,
+                    # so take only the newest forecast for each time step.
                     cursor.execute(
                         f"""
-                        SELECT
+                        SELECT DISTINCT ON ({time_column})
                             {time_column} as forecast_for,
                             {temperature_expr} as temperature,
                             {humidity_expr} as humidity,
@@ -1481,7 +1483,7 @@ class PGDB:
                             {forecast_time_expr} as forecast_time
                         FROM weather_forecasts
                         WHERE {where_sql}
-                        ORDER BY {time_column}
+                        ORDER BY {time_column}, {forecast_time_expr} DESC
                         LIMIT %s
                         """,
                         (*params, hours)
@@ -1874,7 +1876,7 @@ class PGDB:
                 if barn_id:
                     cursor.execute(
                         """
-                        SELECT alert_id, dedupe_key, alert_type, barn_id, feeding_location_id
+                        SELECT alert_id, dedupe_key, alert_type, barn_id, feeding_location_id, predicted_for, last_seen_at
                         FROM alerts
                         WHERE origin = 'predicted' AND status = 'active' AND barn_id = %s
                         """,
@@ -1883,7 +1885,7 @@ class PGDB:
                 else:
                     cursor.execute(
                         """
-                        SELECT alert_id, dedupe_key, alert_type, barn_id, feeding_location_id
+                        SELECT alert_id, dedupe_key, alert_type, barn_id, feeding_location_id, predicted_for, last_seen_at
                         FROM alerts
                         WHERE origin = 'predicted' AND status = 'active'
                         """
@@ -1920,6 +1922,43 @@ class PGDB:
                 conn.rollback()
                 logger.error(f"Error resolving alert: {e}")
                 raise
+
+    def dismiss_alert(self, alert_id: str) -> bool:
+        """A user cleared this alert. It leaves the lists, and the same alert is not raised
+        again until the alert cooldown has passed since now (snooze): the recent-alert checks
+        count dismissed rows by resolved_at, predicted ones via predicted_recently_dismissed.
+        Returns False if the alert was not active."""
+        with self.get_connection_context() as conn:
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("""
+                        UPDATE alerts
+                        SET status = 'dismissed',
+                            resolved_at = CURRENT_TIMESTAMP
+                        WHERE alert_id = %s AND status = 'active'
+                    """, (alert_id,))
+                    changed = (cursor.rowcount or 0) > 0
+                    conn.commit()
+                    return changed
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"Error dismissing alert: {e}")
+                raise
+
+    def predicted_recently_dismissed(self, dedupe_key: str, hours: float) -> bool:
+        """True while a user-dismissed predicted alert with this dedupe_key is snoozed."""
+        with self.get_connection_context() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    SELECT 1
+                    FROM alerts
+                    WHERE origin = 'predicted'
+                        AND dedupe_key = %s
+                        AND status = 'dismissed'
+                        AND resolved_at >= NOW() - INTERVAL '%s hours'
+                    LIMIT 1
+                """, (dedupe_key, hours))
+                return cursor.fetchone() is not None
 
     def clear_alerts(
         self,
@@ -2011,8 +2050,9 @@ class PGDB:
                         DELETE FROM alerts
                         WHERE created_at < NOW() - INTERVAL '%s hours'
                             AND origin = 'observed'
+                            AND NOT (status = 'dismissed' AND resolved_at >= NOW() - INTERVAL '%s hours')
                         """,
-                        (hours,)
+                        (hours, hours)
                     )
                     affected = cursor.rowcount or 0
                     conn.commit()
@@ -2121,12 +2161,13 @@ class PGDB:
                     WHERE barn_id = %s
                         AND alert_type = %s
                         AND feeding_location_id = %s
-                        AND created_at >= NOW() - INTERVAL '%s hours'
-                        AND status = 'active'
+                        AND COALESCE(origin, 'observed') <> 'predicted'
+                        AND ((status = 'active' AND created_at >= NOW() - INTERVAL '%s hours')
+                             OR (status = 'dismissed' AND resolved_at >= NOW() - INTERVAL '%s hours'))
                     ORDER BY created_at DESC
                     LIMIT 1
                     """,
-                    (barn_id, alert_type, feeding_location_id, hours)
+                    (barn_id, alert_type, feeding_location_id, hours, hours)
                 )
                 return cursor.fetchone()
 
@@ -2144,6 +2185,7 @@ class PGDB:
                     FROM alerts
                     WHERE alert_type = %s
                         AND feeding_location_id = %s
+                        AND COALESCE(origin, 'observed') <> 'predicted'
                         AND created_at >= NOW() - INTERVAL '%s days'
                     """,
                     (alert_type, feeding_location_id, days)
@@ -2160,12 +2202,12 @@ class PGDB:
                     FROM alerts
                     WHERE alert_type = 'animal_health'
                         AND alert_data->>'animal_id' = %s
-                        AND created_at >= NOW() - INTERVAL '%s hours'
-                        AND status = 'active'
+                        AND ((status = 'active' AND created_at >= NOW() - INTERVAL '%s hours')
+                             OR (status = 'dismissed' AND resolved_at >= NOW() - INTERVAL '%s hours'))
                     ORDER BY created_at DESC
                     LIMIT 1
                     """,
-                    (animal_id, hours)
+                    (animal_id, hours, hours)
                 )
                 return cursor.fetchone()
 
@@ -2281,11 +2323,11 @@ class PGDB:
                     FROM alerts
                     WHERE barn_id = %s
                         AND alert_type = %s
-                        AND created_at >= NOW() - INTERVAL '%s hours'
-                        AND status = 'active'
+                        AND ((status = 'active' AND created_at >= NOW() - INTERVAL '%s hours')
+                             OR (status = 'dismissed' AND resolved_at >= NOW() - INTERVAL '%s hours'))
                     ORDER BY created_at DESC
                     LIMIT 1
-                """, (barn_id, alert_type, hours))
+                """, (barn_id, alert_type, hours, hours))
                 return cursor.fetchone()
     
     def get_recent_barn_scope_alert(self, barn_id: str, alert_type: str, hours: float):
@@ -2302,12 +2344,12 @@ class PGDB:
                     WHERE barn_id = %s
                         AND alert_type = %s
                         AND feeding_location_id IS NULL
-                        AND created_at >= NOW() - INTERVAL '%s hours'
-                        AND status = 'active'
+                        AND ((status = 'active' AND created_at >= NOW() - INTERVAL '%s hours')
+                             OR (status = 'dismissed' AND resolved_at >= NOW() - INTERVAL '%s hours'))
                     ORDER BY created_at DESC
                     LIMIT 1
                     """,
-                    (barn_id, alert_type, hours)
+                    (barn_id, alert_type, hours, hours)
                 )
                 return cursor.fetchone()
 
@@ -2714,7 +2756,43 @@ class PGDB:
                 conn.rollback()
                 logger.error(f"Error deleting calendar activity: {e}")
                 raise
-    
+
+    def delete_future_feeding_events(self, parcel_id: str, activity_type_id: str, title_prefix: str,
+                                     time_of_day, weekdays: list, from_wallclock: datetime) -> int:
+        """Delete the feeding events one version of a schedule generated: same barn (parcel), activity
+        type and title prefix, starting at time_of_day on one of weekdays (0 = Monday), at or after
+        from_wallclock. Event times are farm-local wall clock stored as UTC, the way FeedingEventGenerator
+        writes them; from_wallclock is a naive farm-local datetime. Returns the number deleted."""
+        like = title_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with self.get_connection_context() as conn:
+            try:
+                with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                    cursor.execute("""
+                        SELECT id::text AS id, start_datetime
+                        FROM farm_activities_farmcalendaractivity
+                        WHERE parcel_id = %s AND activity_type_id = %s AND title LIKE %s
+                    """, (parcel_id, activity_type_id, like))
+                    ids = []
+                    for row in cursor.fetchall():
+                        start = row["start_datetime"]
+                        if start is None:
+                            continue
+                        if start.tzinfo is not None:
+                            start = start.astimezone(timezone.utc).replace(tzinfo=None)
+                        if start >= from_wallclock and start.time() == time_of_day and start.weekday() in weekdays:
+                            ids.append(row["id"])
+                    if ids:
+                        cursor.execute("""
+                            DELETE FROM farm_activities_farmcalendaractivity
+                            WHERE id::text = ANY(%s)
+                        """, (ids,))
+                    conn.commit()
+                    return len(ids)
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"Error deleting future feeding events: {e}")
+                raise
+
     def create_feeding_schedule(self, barn_id: str, feeding_location_id: str, schedule_name: str,
                                 days_of_week: list, time_start: str, time_end: str,
                                 quantity_kg: float = None, notes: str = None):

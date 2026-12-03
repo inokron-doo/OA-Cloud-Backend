@@ -84,3 +84,19 @@ def feed_timeline(forecast_list: list, weather_samples: Optional[list] = None) -
 def nearest_level(forecast_samples: list[Sample], t: datetime) -> Optional[float]:
     """Predicted feed level closest in time to t (for cancel_feeding_suggestion)."""
     return _nearest_value(t, forecast_samples, "feed_level_pct")
+
+
+def low_feed_targets(
+    result: dict, low_percent: float, critical_percent: Optional[float]
+) -> tuple[float, Optional[float], Optional[datetime]]:
+    """Thresholds the predicted low_feed rule should run on, plus the model's low_at.
+
+    A forecast from the plug-in rate model ("model": "advanced") is a mean path that
+    lags the first real reading below the threshold, so its low-feed time is read at
+    threshold + low_offset_percent and reported as low_at. Simple forecasts are read
+    at the thresholds as they are (no offset, low_at not used)."""
+    if (result or {}).get("model") != "advanced":
+        return low_percent, critical_percent, None
+    offset = float(result.get("low_offset_percent") or 0.0)
+    critical = critical_percent + offset if critical_percent is not None else None
+    return low_percent + offset, critical, to_utc(result.get("low_at"))

@@ -21,6 +21,7 @@ from src.services.feed_monitor import feed_monitor
 from src.services.feeding_event_generator import feeding_event_generator
 from src.api.barns_router import barns_router
 from src.api.feed_router import feed_router
+from src.api.summary_router import summary_router
 from src.api.farm_calendar_proxy import router as calendar_router
 from src.api.moohero_router import moohero_router
 from src.services.moohero_event_processor import moohero_event_processor
@@ -94,6 +95,7 @@ API_V1 = "/api/v1"
 
 app.include_router(router, tags=["Auth"], prefix=API_V1)
 app.include_router(feed_router, tags=["Feed"], prefix=API_V1)
+app.include_router(summary_router, tags=["Feed"], prefix=API_V1)
 app.include_router(barns_router, tags=["Barns & Farms"], prefix=API_V1)
 app.include_router(weather_router, tags=["Weather"], prefix=API_V1)
 app.include_router(calendar_router, tags=["Farm Calendar"], prefix=f"{API_V1}/farm-calendar")

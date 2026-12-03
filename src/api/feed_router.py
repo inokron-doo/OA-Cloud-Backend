@@ -845,6 +845,29 @@ async def resolve_feed_alert(
         raise HTTPException(status_code=500, detail="Failed to resolve alert")
 
 
+@feed_router.put("/feed/alerts/{alert_id}/dismiss")
+async def dismiss_feed_alert(
+    alert_id: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Clear one alert from the dashboard. The same alert (same type and place, or for a
+    forecast the same predicted condition) is not raised again until the alert cooldown
+    (alert_cooldown_hours, default 6 h) has passed. Returns 404 if not found."""
+    try:
+        from src.utils.db import PGDB
+        db = PGDB()
+        alert = db.get_alert_by_id(alert_id)
+        if not alert:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        changed = db.dismiss_alert(alert_id)
+        return {"message": "Alert cleared" if changed else "Alert was not active"}
+    except HTTPException:
+        raise
+    except Exception:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="Failed to clear alert")
+
+
 @feed_router.delete("/feed/alerts/clear")
 async def clear_feed_alerts(
     barn_id: str = Query(None),
@@ -1067,14 +1090,16 @@ async def update_feeding_schedule(
 ):
     """Update a feeding schedule. Only provided fields are changed.
 
-    If the schedule remains active after the update, calendar events are regenerated.
+    The future calendar events of the previous version are removed and the location's events are
+    regenerated from its active schedules, so a changed time does not leave the old feedings behind.
     Set `is_active=false` to deactivate without deleting.
     """
     try:
         from src.utils.db import PGDB
         from src.services.feeding_event_generator import feeding_event_generator
-        
+
         db = PGDB()
+        previous = db.get_feeding_schedule_by_id(schedule_id)
         result = db.update_feeding_schedule(
             schedule_id=schedule_id,
             schedule_name=updates.schedule_name,
@@ -1087,16 +1112,14 @@ async def update_feeding_schedule(
         )
         if not result:
             raise HTTPException(status_code=404, detail="Schedule not found")
-        
-        if result.get('is_active'):
-            event_result = await feeding_event_generator.generate_events_for_schedule_id(schedule_id)
-            return {
-                "message": "Schedule updated successfully",
-                "schedule": result,
-                "events": event_result
-            }
-        
-        return {"message": "Schedule updated successfully", "schedule": result}
+
+        removed = await feeding_event_generator.remove_future_events(previous)
+        event_result = await feeding_event_generator.regenerate_location(previous['feeding_location_id'])
+        return {
+            "message": "Schedule updated successfully",
+            "schedule": result,
+            "events": {"events_removed": removed, **event_result}
+        }
     except HTTPException:
         raise
     except Exception:
@@ -1111,15 +1134,21 @@ async def delete_feeding_schedule(
 ):
     """Deactivate a feeding schedule (soft delete).
 
-    The record is retained with `is_active=false`. Returns 404 if not found.
+    The record is retained with `is_active=false`; its future calendar events are removed.
+    Returns 404 if not found.
     """
     try:
         from src.utils.db import PGDB
+        from src.services.feeding_event_generator import feeding_event_generator
         db = PGDB()
+        previous = db.get_feeding_schedule_by_id(schedule_id)
         success = db.delete_feeding_schedule(schedule_id)
         if not success:
             raise HTTPException(status_code=404, detail="Schedule not found")
-        return {"message": "Schedule deactivated successfully"}
+        removed = await feeding_event_generator.remove_future_events(previous)
+        if previous:
+            await feeding_event_generator.regenerate_location(previous['feeding_location_id'])
+        return {"message": "Schedule deactivated successfully", "events_removed": removed}
     except HTTPException:
         raise
     except Exception:

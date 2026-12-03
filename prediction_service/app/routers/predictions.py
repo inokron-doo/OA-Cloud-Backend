@@ -7,6 +7,7 @@ from app.schemas.prediction import FeedForecastRequest, FeedForecastResponse
 from app.security import get_internal_api_key
 from app.services.data_loader import load_prediction_input
 from app.services.forecast_engine import generate_feed_forecast
+from app.services.model_plugin import get_rate_model
 from app.services.settings_service import resolve_prediction_settings
 
 router = APIRouter()
@@ -55,6 +56,8 @@ def feed_forecast(
         history=data["history"],
         feeding_events=data["feeding_events"],
         settings=settings,
+        rate_model=get_rate_model(payload.feeding_location_id),
+        low_threshold_percent=payload.low_threshold_percent,
     )
 
     unmapped_events = data["unmapped_events"] if payload.include_unmapped_events else []

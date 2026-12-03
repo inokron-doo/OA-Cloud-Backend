@@ -22,6 +22,7 @@ async def get_feed_forecast_from_prediction_service(
     start_time: datetime | None = None,
     end_time: datetime | None = None,
     apply_local_shift: bool = True,
+    low_threshold_percent: float | None = None,
 ):
     payload = {
         "feeding_location_id": feeding_location_id,
@@ -39,6 +40,9 @@ async def get_feed_forecast_from_prediction_service(
 
     if end_time:
         payload["end_time"] = end_time.isoformat()
+
+    if low_threshold_percent is not None:
+        payload["low_threshold_percent"] = low_threshold_percent
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         response = await client.post(
@@ -72,6 +76,14 @@ async def get_feed_forecast_from_prediction_service(
                     dt = datetime.fromisoformat(curr_time)
                     dt_fake_utc = dt.astimezone(ljubljana).replace(tzinfo=timezone.utc)
                     data["result"]["current_time"] = dt_fake_utc.isoformat()
+                except ValueError:
+                    pass
+
+            low_at = data["result"].get("low_at")
+            if low_at:
+                try:
+                    dt = datetime.fromisoformat(low_at)
+                    data["result"]["low_at"] = dt.astimezone(ljubljana).replace(tzinfo=timezone.utc).isoformat()
                 except ValueError:
                     pass
 

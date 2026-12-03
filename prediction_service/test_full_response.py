@@ -1,7 +1,9 @@
 import os
 import json
 
-os.environ["DATABASE_URL"] = "postgresql://inokron_user:Inokron123@72.146.216.68:5433/inokron_db"
+# DATABASE_URL must come from the environment (data_loader reads it); never hard-code credentials here.
+if not os.environ.get("DATABASE_URL"):
+    raise SystemExit("Set DATABASE_URL to run this script")
 
 from app.services.data_loader import load_prediction_input
 from app.services.settings_service import resolve_prediction_settings

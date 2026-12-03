@@ -6,6 +6,35 @@ import pandas as pd
 
 FARM_TIMEZONE = ZoneInfo("Europe/Ljubljana")
 
+# Advanced (plug-in) model: the rate comes from the trained model, so recent history only
+# supplies the start level. It needs a few fresh readings instead of prediction_min_points.
+ADVANCED_MIN_POINTS = 3          # the last 3 readings must be fresh; the start level is their mean
+ADVANCED_MAX_AGE_MINUTES = 60    # how old the oldest of those readings may be
+
+
+def advanced_ready(df: pd.DataFrame, now: pd.Timestamp | None = None) -> bool:
+    """True when the last ADVANCED_MIN_POINTS readings are all within ADVANCED_MAX_AGE_MINUTES."""
+    if len(df) < ADVANCED_MIN_POINTS:
+        return False
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    oldest_used = df["time"].iloc[-ADVANCED_MIN_POINTS]
+    return oldest_used >= now - pd.Timedelta(minutes=ADVANCED_MAX_AGE_MINUTES)
+
+
+def start_level(df: pd.DataFrame, rate_model=None) -> float:
+    """Forecast start level: the latest reading, or with the advanced model the mean of the
+    last ADVANCED_MIN_POINTS readings, so one noisy reading does not shift the whole curve.
+    Readings before the last sudden rise or drop (refill, feed removed) are left out, so the
+    mean never straddles a jump; right after a jump that is the jump reading alone."""
+    if rate_model is None:
+        return float(df.iloc[-1]["feed_level_pct"])
+    tail = df.tail(ADVANCED_MIN_POINTS)
+    if "sudden_rise" in tail.columns and "sudden_drop" in tail.columns:
+        jumps = (tail["sudden_rise"] | tail["sudden_drop"]).to_numpy()
+        if jumps.any():
+            tail = tail.iloc[int(np.flatnonzero(jumps)[-1]):]
+    return float(tail["feed_level_pct"].mean())
+
 
 def get_timezone(settings: dict) -> ZoneInfo:
     return ZoneInfo(settings.get("prediction_timezone", "Europe/Ljubljana"))
@@ -424,14 +453,21 @@ def simulate_forecast(
     rates: dict,
     capacity_info: dict,
     settings: dict,
+    rate_model=None,
+    low_target_percent: float | None = None,
+    low_at_out: dict | None = None,
 ) -> tuple[list, list]:
+    """Step the trough level forward. With rate_model (plug-in, see model_plugin.py)
+    the per-step rate comes from rate_model.rate(level, hour_local, thi); otherwise
+    from the day/night rates. If low_target_percent and low_at_out are given, the
+    end time of the first step at or below the target is stored in low_at_out["low_at"]."""
     tz = get_timezone(settings)
     step_minutes = int(settings.get("prediction_resample_minutes", 15))
     forecast_hours = int(settings.get("prediction_forecast_hours", 24))
     output_step_minutes = 60
 
     start_time = df["time"].max()
-    current_level = float(df.iloc[-1]["feed_level_pct"])
+    current_level = start_level(df, rate_model)
     end_time = start_time + pd.Timedelta(hours=forecast_hours)
     step = pd.Timedelta(minutes=step_minutes)
     output_step = pd.Timedelta(minutes=output_step_minutes)
@@ -458,9 +494,13 @@ def simulate_forecast(
         night_start = int(settings.get("prediction_night_start_hour", 18))
         period = "night" if hour < day_start or hour >= night_start else "day"
 
-        base_rate = float(rates[period]["final_rate"])
-        thi_multiplier = get_thi_multiplier(latest_thi, settings)
-        adjusted_rate = base_rate * thi_multiplier
+        if rate_model is not None:
+            hour_local = local_time.hour + local_time.minute / 60.0
+            adjusted_rate = float(rate_model.rate(current_level, hour_local, latest_thi))
+        else:
+            base_rate = float(rates[period]["final_rate"])
+            thi_multiplier = get_thi_multiplier(latest_thi, settings)
+            adjusted_rate = base_rate * thi_multiplier
 
         current_level, applied, pending_events = apply_due_refills(
             current_time,
@@ -473,6 +513,14 @@ def simulate_forecast(
 
         step_hours = step_minutes / 60.0
         current_level = max(0.0, current_level - (adjusted_rate * step_hours))
+
+        if (
+            low_at_out is not None
+            and low_target_percent is not None
+            and "low_at" not in low_at_out
+            and current_level <= low_target_percent
+        ):
+            low_at_out["low_at"] = iso_utc(current_time + step)
 
         emit = current_time >= next_output_time or bool(applied)
         if emit:
@@ -495,13 +543,27 @@ def estimate_empty_at(forecast: list) -> str | None:
     return None
 
 
-def generate_feed_forecast(history: list, feeding_events: list, settings: dict) -> dict:
+DEFAULT_LOW_THRESHOLD_PERCENT = 20.0
+
+
+def generate_feed_forecast(
+    history: list,
+    feeding_events: list,
+    settings: dict,
+    *,
+    rate_model=None,
+    low_threshold_percent: float | None = None,
+) -> dict:
+    """rate_model: optional plug-in (model_plugin.get_rate_model); None = simple model.
+    low_threshold_percent: the farm's low-feed alert threshold, used for low_at."""
     df = clean_history(history, settings)
     tz = get_timezone(settings)
 
     if df.empty:
         return {
             "status": "no_data",
+            "model": "advanced" if rate_model is not None else "simple",
+            "low_at": None,
             "timezone": tz.key,
             "history_points": 0,
             "rate_points_used": 0,
@@ -510,10 +572,15 @@ def generate_feed_forecast(history: list, feeding_events: list, settings: dict) 
             "alerts": [],
         }
 
-    min_points = int(settings.get("prediction_min_points", 30))
-    if len(df) < min_points:
+    if rate_model is not None:
+        enough = advanced_ready(df)
+    else:
+        enough = len(df) >= int(settings.get("prediction_min_points", 30))
+    if not enough:
         return {
             "status": "insufficient_data",
+            "model": "advanced" if rate_model is not None else "simple",
+            "low_at": None,
             "timezone": tz.key,
             "history_points": len(df),
             "rate_points_used": 0,
@@ -527,8 +594,18 @@ def generate_feed_forecast(history: list, feeding_events: list, settings: dict) 
     rates = compute_day_night_rates(df, settings)
     capacity_info = estimate_trough_capacity_kg(df, normalized_events, settings)
 
+    threshold = (
+        float(low_threshold_percent)
+        if low_threshold_percent is not None
+        else DEFAULT_LOW_THRESHOLD_PERCENT
+    )
+    low_offset = float(getattr(rate_model, "cross_offset_percent", 0.0)) if rate_model is not None else 0.0
+    low_at_out: dict = {}
     forecast, applied_refills = simulate_forecast(
-        df, normalized_events, rates, capacity_info, settings
+        df, normalized_events, rates, capacity_info, settings,
+        rate_model=rate_model,
+        low_target_percent=threshold + low_offset,
+        low_at_out=low_at_out,
     )
 
     latest_thi = None
@@ -539,7 +616,7 @@ def generate_feed_forecast(history: list, feeding_events: list, settings: dict) 
 
     current_time = df["time"].iloc[-1]
     current_local_time = df["local_time"].iloc[-1]
-    current_level = float(df.iloc[-1]["feed_level_pct"])
+    current_level = start_level(df, rate_model)
 
     ignored_points = {
         "sudden_drops": int(df["sudden_drop"].sum()),
@@ -574,6 +651,10 @@ def generate_feed_forecast(history: list, feeding_events: list, settings: dict) 
         "applied_refills": applied_refills,
         "forecast": forecast,
         "alerts": alerts,
+        "model": "advanced" if rate_model is not None else "simple",
+        "low_threshold_percent": threshold,
+        "low_offset_percent": low_offset,
+        "low_at": low_at_out.get("low_at"),
     }
 
 

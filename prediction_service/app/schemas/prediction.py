@@ -7,6 +7,8 @@ class FeedForecastRequest(BaseModel):
     history_hours: int | None = Field(default=None, ge=1, le=2160)
     forecast_hours: int | None = Field(default=None, ge=1, le=240)
     include_unmapped_events: bool = True
+    # The farm's low-feed alert threshold; the response's low_at is read against it.
+    low_threshold_percent: float | None = Field(default=None, ge=0, le=100)
 
 
 class FeedForecastResponse(BaseModel):

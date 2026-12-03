@@ -15,6 +15,21 @@ from zoneinfo import ZoneInfo
 
 UTC = ZoneInfo("UTC")
 
+# A feeding shows as a sustained rise: the median of this many consecutive readings must lie
+# feed_rise_percent above the lowest reading before them (one stray high reading is not enough).
+RISE_SMOOTH_READINGS = 3
+
+
+def feed_rise(values: list) -> float:
+    """Largest sustained rise in a time-ordered list of feed levels: the median of
+    RISE_SMOOTH_READINGS consecutive readings minus the lowest reading before them.
+    A fall never counts as a rise."""
+    n = RISE_SMOOTH_READINGS
+    best = 0.0
+    for j in range(1, len(values) - n + 1):
+        best = max(best, sorted(values[j:j + n])[n // 2] - min(values[:j]))
+    return best
+
 
 def parse_time(value):
     """Coerce a schedule time field (time object or 'HH:MM[:SS]' string) to a time."""
@@ -115,7 +130,7 @@ async def check_missed_feeding(
             values = [r["numeric_value"] for r in readings if r.get("numeric_value") is not None]
             if not values:
                 continue
-            if max(values) - min(values) < feed_rise_percent:
+            if feed_rise(values) < feed_rise_percent:
                 recent = db.get_recent_alert_for_location(
                     barn_id, "missed_feeding", feeding_location_id, cooldown_hours
                 )
@@ -158,7 +173,7 @@ async def check_unexpected_feeding(
     values = [r["numeric_value"] for r in readings if r.get("numeric_value") is not None]
     if not values:
         return
-    if max(values) - min(values) < feed_rise_percent:
+    if feed_rise(values) < feed_rise_percent:
         return
 
     # A rise is "expected" if now falls inside any active schedule's window.

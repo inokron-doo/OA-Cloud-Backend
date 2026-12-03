@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from src.services.rules.continuous import evaluate, low_feed_rule
 from src.services.rules.forecast import (
     feed_timeline,
+    low_feed_targets,
     nearest_level,
     thi_timeline,
     to_utc,
@@ -80,6 +82,44 @@ def test_nearest_level():
     )
     assert nearest_level(ts, T0 + timedelta(hours=1)) == 90.0  # closer to 12:00
     assert nearest_level(ts, T0 + timedelta(hours=3)) == 60.0  # closer to 16:00
+
+
+# A falling forecast curve, hourly: 40, 35, 30, ... (reaches 30 at +2 h, 20 at +4 h).
+FALLING = [
+    {"time": (T0 + timedelta(hours=h)).isoformat(), "level_percent": 40.0 - 5 * h}
+    for h in range(8)
+]
+
+
+def test_low_feed_targets_simple_unchanged():
+    result = {"model": "simple", "low_offset_percent": 0.0, "low_at": "2026-06-18T16:00:00+00:00", "forecast": FALLING}
+    assert low_feed_targets(result, 20.0, 10.0) == (20.0, 10.0, None)
+    # responses from an older prediction service carry no model key
+    assert low_feed_targets({"forecast": FALLING}, 20.0, 10.0) == (20.0, 10.0, None)
+    res = evaluate(low_feed_rule(20.0, 10.0), feed_timeline(FALLING), T0 + timedelta(hours=24))
+    assert res.crossed and res.sample.t == T0 + timedelta(hours=4) and res.severity == "warning"
+
+
+def test_low_feed_targets_advanced_offset_and_low_at():
+    result = {
+        "model": "advanced",
+        "low_offset_percent": 10.0,
+        "low_at": "2026-06-18T13:45:00+00:00",
+        "forecast": FALLING,
+    }
+    warn, crit, low_at = low_feed_targets(result, 20.0, 10.0)
+    assert (warn, crit) == (30.0, 20.0)
+    assert low_at == T0 + timedelta(hours=1, minutes=45)
+    # the rule now fires where the mean path reaches 30 %, two hours earlier than simple
+    res = evaluate(low_feed_rule(warn, crit), feed_timeline(FALLING), T0 + timedelta(hours=24))
+    assert res.crossed and res.sample.t == T0 + timedelta(hours=2) and res.severity == "warning"
+    # no critical threshold stays None
+    assert low_feed_targets(result, 20.0, None)[1] is None
+
+
+def test_low_feed_targets_advanced_without_low_at():
+    warn, crit, low_at = low_feed_targets({"model": "advanced", "low_offset_percent": 10.0}, 25.0, 10.0)
+    assert (warn, crit, low_at) == (35.0, 20.0, None)
 
 
 def _run_all():

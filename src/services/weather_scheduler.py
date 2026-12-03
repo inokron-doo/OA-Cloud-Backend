@@ -75,7 +75,7 @@ class WeatherScheduler:
             
             async with httpx.AsyncClient(timeout=30.0) as client:
                 forecast_response = await client.get(
-                    f"{WEATHER_SERVICE_URL}/api/data/weather/?lat={lat}&lon={lon}",
+                    f"{WEATHER_SERVICE_URL}/api/data/forecast5/?lat={lat}&lon={lon}",
                     headers={"Authorization": f"Bearer {token}"},
                 )
                 

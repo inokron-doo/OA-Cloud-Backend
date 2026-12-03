@@ -2,10 +2,14 @@ import os
 import logging
 from datetime import datetime, timedelta, time
 from typing import List
+from zoneinfo import ZoneInfo
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from src.utils.db import PGDB
 
 logger = logging.getLogger(__name__)
+
+# Schedule times are farm-local wall clock; "future" events are judged in this zone.
+FARM_TIMEZONE = ZoneInfo("Europe/Ljubljana")
 
 class FeedingEventGenerator:
     def __init__(self):
@@ -160,5 +164,44 @@ class FeedingEventGenerator:
             "events_generated": generated,
             "events_skipped": skipped
         }
+
+    def _ensure_feeding_activity_type(self):
+        if not self.feeding_activity_type_id:
+            activity_types = self.db.get_calendar_activity_types()
+            feeding_type = next((t for t in activity_types if t.get('name', '').lower() == 'feeding'), None)
+            if not feeding_type:
+                raise ValueError("'Feeding' activity type not found")
+            self.feeding_activity_type_id = feeding_type['id']
+
+    async def remove_future_events(self, schedule: dict) -> int:
+        """Delete the future calendar events that this version of the schedule generated (same barn,
+        location title, start time and weekdays), so a changed or deactivated schedule does not leave
+        its old feedings in the calendar. Past events are kept."""
+        if not schedule or schedule.get('time_start') is None:
+            return 0
+        self._ensure_feeding_activity_type()
+        now_local = datetime.now(FARM_TIMEZONE).replace(tzinfo=None)
+        removed = self.db.delete_future_feeding_events(
+            schedule['barn_id'],
+            self.feeding_activity_type_id,
+            f"Feeding - {schedule.get('location_name') or 'Unknown Location'}",
+            schedule['time_start'],
+            list(schedule.get('days_of_week') or []),
+            now_local,
+        )
+        logger.info(f"Schedule {schedule.get('schedule_name')}: removed {removed} future events of its previous version")
+        return removed
+
+    async def regenerate_location(self, feeding_location_id: str) -> dict:
+        """Create the missing future events for every active schedule of one feeding location
+        (existing events are skipped by the duplicate check)."""
+        self._ensure_feeding_activity_type()
+        generated = skipped = 0
+        for schedule in self.db.get_feeding_schedules(feeding_location_id=feeding_location_id, is_active=True):
+            g, s = await self._generate_events_for_schedule(schedule)
+            generated += g
+            skipped += s
+        return {"events_generated": generated, "events_skipped": skipped}
+
 
 feeding_event_generator = FeedingEventGenerator()
